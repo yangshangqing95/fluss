@@ -17,18 +17,24 @@
 
 package org.apache.fluss.client.lookup;
 
+import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
+import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.AuthenticationException;
+import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.LookupLimitExceededException;
+import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.RetriableAuthenticationException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -38,6 +44,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.LookupResponse;
+import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
@@ -49,12 +56,14 @@ import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.ManualClock;
 import org.apache.fluss.utils.clock.SystemClock;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -862,6 +871,47 @@ public class LookupSenderTest {
     }
 
     @Test
+    void testOnlyRetriableAuthenticationFailureWaitsForLeader() throws Exception {
+        ManualClock clock = new ManualClock(1_000);
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10_000, 0), clock);
+        metadataUpdater.failLeaderLookups(
+                TABLE_BUCKET, 1, new RetriableAuthenticationException("Retry authentication"));
+        LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key"));
+        lookupSender.sendLookups(Collections.singletonList(query));
+        assertThat(query.future()).isNotDone();
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isEqualTo(1_100);
+
+        AuthenticationException rejected = new AuthenticationException("Credentials rejected");
+        metadataUpdater.failLeaderLookups(
+                TABLE_BUCKET, 1, new FlussRuntimeException("Failed to update metadata", rejected));
+        clock.advanceTime(100, TimeUnit.MILLISECONDS);
+        lookupSender.runOnce(false);
+
+        assertThat(query.future()).hasFailedWithThrowableThat().isSameAs(rejected);
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
+    }
+
+    @Test
+    void testMissingPartitionsOfInaccessibleTableDoNotFallBack() throws Exception {
+        restartLookupSenderWithoutThread(
+                new ExponentialBackoff(100, 2, 10_000, 0), new ManualClock(1_000));
+        TableBucket first = new TableBucket(DATA1_TABLE_ID_PK, 11L, 0);
+        TableBucket second = new TableBucket(DATA1_TABLE_ID_PK, 12L, 0);
+        PartitionNotExistException missing = new PartitionNotExistException("Unknown partition");
+        metadataUpdater.failLeaderLookups(first, 1, missing);
+        metadataUpdater.failLeaderLookups(second, 1, missing);
+        AuthorizationException denied = new AuthorizationException("Access denied");
+        metadataUpdater.failTableRefreshes(denied);
+        LookupQuery query1 = new LookupQuery(DATA1_TABLE_PATH_PK, first, bytes("key1"));
+        LookupQuery query2 = new LookupQuery(DATA1_TABLE_PATH_PK, second, bytes("key2"));
+        lookupSender.sendLookups(Arrays.asList(query1, query2));
+
+        assertThat(metadataUpdater.tableRefreshes()).isEqualTo(1);
+        assertThat(query1.future()).hasFailedWithThrowableThat().isSameAs(denied);
+        assertThat(query2.future()).hasFailedWithThrowableThat().isSameAs(denied);
+    }
+
+    @Test
     void testMissingPartitionOfDroppedTableFailsWithTableNotExist() throws Exception {
         ManualClock clock = new ManualClock(1_000);
         restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10_000, 0), clock);
@@ -879,6 +929,61 @@ public class LookupSenderTest {
                 .isInstanceOf(ExecutionException.class)
                 .hasRootCauseInstanceOf(TableNotExistException.class)
                 .hasMessageContaining("does not exist");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testMissingPartitionWaitsForSuccessfulTableRefresh(boolean networkFailure)
+            throws Exception {
+        ManualClock clock = new ManualClock(1_000);
+        AtomicInteger requests = new AtomicInteger();
+        TestingRpcClient rpc =
+                new TestingRpcClient(
+                        (node, key) -> {
+                            int request = requests.incrementAndGet();
+                            if (request == 1 || request == 3) {
+                                return FutureUtils.completedExceptionally(
+                                        new PartitionNotExistException(
+                                                "Partition missing or inaccessible"));
+                            }
+                            if (request == 2) {
+                                // The table-only refresh hits a disconnected or still starting
+                                // tablet server.
+                                return networkFailure
+                                        ? FutureUtils.completedExceptionally(
+                                                new NetworkException("Disconnected"))
+                                        : CompletableFuture.completedFuture(new MetadataResponse());
+                            }
+                            // A healthy server returns a filtered response after the backoff.
+                            MetadataResponse filtered = new MetadataResponse();
+                            filtered.addTabletServer()
+                                    .setNodeId(1)
+                                    .setHost("localhost")
+                                    .setPort(8080);
+                            return CompletableFuture.completedFuture(filtered);
+                        });
+        LookupSender sender =
+                new LookupSender(
+                        new MetadataUpdater(rpc, new Configuration(), metadataUpdater.getCluster()),
+                        new LookupQueue(lookupQueueConf(), clock),
+                        MAX_INFLIGHT_REQUESTS,
+                        MAX_RETRIES,
+                        new ExponentialBackoff(100, 2, 10_000, 0),
+                        (short) -1,
+                        1000);
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 11L, 0);
+        LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, bucket, bytes("key"));
+        sender.sendLookups(Collections.singletonList(query));
+
+        assertThat(query.future()).isNotDone();
+        assertThat(sender.getNextLeaderLookupTimeMs(bucket)).isEqualTo(1_100);
+        assertThat(query.retries()).isZero();
+        clock.advanceTime(100, TimeUnit.MILLISECONDS);
+        sender.runOnce(false);
+        assertThat(query.future())
+                .hasFailedWithThrowableThat()
+                .isInstanceOf(AuthorizationException.class);
+        assertThat(requests.get()).isEqualTo(4);
     }
 
     @Test
@@ -1763,12 +1868,12 @@ public class LookupSenderTest {
         }
 
         @Override
-        public synchronized void updateTableOrPartitionMetadata(
-                TablePath tablePath, @Nullable Long partitionId) {
+        public synchronized Cluster refreshLookupMetadata(PhysicalTablePath path) {
             tableRefreshes.incrementAndGet();
             if (tableRefreshFailure != null) {
                 throw tableRefreshFailure;
             }
+            TablePath tablePath = path.getTablePath();
             Long tableId = remappedTables.get(tablePath);
             if (tableId != null) {
                 Map<TablePath, Long> tableIdByPath = new HashMap<>(cluster.getTableIdByPath());
@@ -1783,10 +1888,11 @@ public class LookupSenderTest {
                                 cluster.getBucketCountByTableOrPartition(),
                                 Collections.emptyMap()));
             }
+            return cluster;
         }
 
         @Override
-        public synchronized int leaderFor(TablePath tablePath, TableBucket tableBucket) {
+        public synchronized int leaderForLookup(TablePath tablePath, TableBucket tableBucket) {
             Integer remaining = remainingFailures.get(tableBucket);
             if (remaining != null && cluster.leaderFor(tableBucket) == null) {
                 if (remaining > 0) {
@@ -1801,7 +1907,7 @@ public class LookupSenderTest {
                 // The metadata refresh finds the leader again.
                 cacheLeader(tableBucket);
             }
-            return super.leaderFor(tablePath, tableBucket);
+            return super.leaderForLookup(tablePath, tableBucket);
         }
 
         private static Cluster withoutLeaders(Cluster cluster, Set<TableBucket> tableBuckets) {

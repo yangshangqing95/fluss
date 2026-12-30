@@ -20,7 +20,7 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.getter.PartitionGetter;
-import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -41,6 +41,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.isPastAutoPartition;
@@ -133,7 +134,7 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
                 bucketCount = routing.getBucketCount();
             } catch (PartitionNotExistException e) {
                 return mayFallbackToHistoricalLookup(bkBytes, pkBytes, originalPartitionName);
-            } catch (InvalidBucketRoutingException e) {
+            } catch (ApiException e) {
                 return completedExceptionally(e);
             }
         }
@@ -214,8 +215,7 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
             boolean historicalLookup,
             @Nullable String originalPartitionName,
             int bucketCount) {
-        CompletableFuture<LookupResult> lookupFuture = new CompletableFuture<>();
-        lookupClient
+        return lookupClient
                 .lookup(
                         tableInfo.getTablePath(),
                         tableBucket,
@@ -223,40 +223,24 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
                         insertIfNotExists,
                         historicalLookup ? originalPartitionName : null,
                         bucketCount)
-                .whenComplete(
+                .handle(
                         (result, error) -> {
-                            if (error != null) {
-                                // Only a missing normal partition with a captured original name can
-                                // fall back. An already historical lookup must propagate its
-                                // failure; falling back again would repeatedly issue the same
-                                // historical lookup.
-                                if (!(error instanceof PartitionNotExistException)
-                                        || historicalLookup
-                                        || originalPartitionName == null) {
-                                    lookupFuture.completeExceptionally(error);
-                                    return;
-                                }
-
-                                mayFallbackToHistoricalLookup(
-                                                bucketKeyBytes, keyBytes, originalPartitionName)
-                                        .whenComplete(
-                                                (historicalResult, historicalError) -> {
-                                                    if (historicalError != null) {
-                                                        lookupFuture.completeExceptionally(
-                                                                historicalError);
-                                                    } else {
-                                                        lookupFuture.complete(historicalResult);
-                                                    }
-                                                });
-                            } else {
-                                handleLookupResponse(
+                            if (error == null) {
+                                return decodeLookupResponse(
                                         result == null
                                                 ? Collections.emptyList()
-                                                : Collections.singletonList(result),
-                                        lookupFuture);
+                                                : Collections.singletonList(result));
                             }
-                        });
-        return lookupFuture;
+                            // Only a missing normal partition can fall back, and only once.
+                            if (error instanceof PartitionNotExistException
+                                    && !historicalLookup
+                                    && originalPartitionName != null) {
+                                return mayFallbackToHistoricalLookup(
+                                        bucketKeyBytes, keyBytes, originalPartitionName);
+                            }
+                            return completedExceptionally(error);
+                        })
+                .thenCompose(Function.identity());
     }
 
     private static CompletableFuture<LookupResult> completedExceptionally(Throwable throwable) {

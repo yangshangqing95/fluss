@@ -44,6 +44,8 @@ import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -642,6 +644,90 @@ public class FlussAuthorizationITCase {
             assertThat(guestGateway.metadata(metadataRequest).get().getTableMetadatasList())
                     .hasSize(1);
         }
+    }
+
+    @Test
+    void testLookupAfterPermissionRevokedAndLeaderInvalidated() throws Exception {
+        List<AclBinding> acl = grantGuestRead(data1TablePathPk);
+        try (Table table = guestConn.getTable(data1TablePathPk)) {
+            Lookuper lookuper = table.newLookup().createLookuper();
+            assertThat(lookuper.lookup(row(1)).get(30, TimeUnit.SECONDS).getRowList()).isEmpty();
+
+            revokeGuestRead(acl);
+            // Force a metadata refresh while retaining the previously visible table ID.
+            ((FlussConnection) guestConn)
+                    .getMetadataUpdater()
+                    .invalidPhysicalTableBucketMeta(
+                            Collections.singleton(PhysicalTablePath.of(data1TablePathPk)));
+            assertThatThrownBy(() -> lookuper.lookup(row(1)).get(10, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(AuthorizationException.class)
+                    .hasMessageContaining(data1TablePathPk.getTableName());
+        }
+    }
+
+    @Test
+    void testLookupAfterPermissionRevokedWithUncachedPartition() throws Exception {
+        TablePath path =
+                tableNames.tablePath(data1TablePathPk.getDatabaseName(), "partitioned_lookup");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("sub", DataTypes.INT())
+                        .column("region", DataTypes.STRING())
+                        .primaryKey("id", "sub", "region")
+                        .build();
+        rootAdmin
+                .createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .partitionedBy("region")
+                                .distributedBy(1, "id")
+                                .build(),
+                        false)
+                .get();
+        rootAdmin
+                .createPartition(
+                        path, new PartitionSpec(Collections.singletonMap("region", "east")), false)
+                .get();
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(path);
+
+        List<AclBinding> acl = grantGuestRead(path);
+        try (Table table = guestConn.getTable(path)) {
+            Lookuper primary = table.newLookup().createLookuper();
+            Lookuper prefix = table.newLookup().lookupBy("id", "region").createLookuper();
+            revokeGuestRead(acl);
+
+            // Both lookups need to resolve the partition by name before sending a bucket request.
+            for (CompletableFuture<?> result :
+                    Arrays.asList(
+                            primary.lookup(row(1, 2, "east")), prefix.lookup(row(1, "east")))) {
+                assertThatThrownBy(() -> result.get(10, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(AuthorizationException.class)
+                        .hasMessageContaining(path.getTableName());
+            }
+        }
+    }
+
+    private List<AclBinding> grantGuestRead(TablePath path) throws Exception {
+        List<AclBinding> acl =
+                Collections.singletonList(
+                        new AclBinding(
+                                Resource.table(path),
+                                new AccessControlEntry(
+                                        guestPrincipal,
+                                        WILD_CARD_HOST,
+                                        READ,
+                                        PermissionType.ALLOW)));
+        rootAdmin.createAcls(acl).all().get();
+        FLUSS_CLUSTER_EXTENSION.waitUntilAuthenticationSync(acl, true);
+        return acl;
+    }
+
+    private void revokeGuestRead(List<AclBinding> acl) throws Exception {
+        rootAdmin.dropAcls(Collections.singletonList(AclBindingFilter.ANY)).all().get();
+        FLUSS_CLUSTER_EXTENSION.waitUntilAuthenticationSync(acl, false);
     }
 
     @Test

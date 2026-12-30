@@ -113,16 +113,17 @@ abstract class AbstractLookuper implements Lookuper {
     protected PartitionRoutingInfo resolvePartitionRouting(String partitionName) {
         PhysicalTablePath partitionPath =
                 PhysicalTablePath.of(tableInfo.getTablePath(), partitionName);
-        metadataUpdater.checkAndUpdatePartitionMetadata(partitionPath);
-
         Cluster cluster = metadataUpdater.getCluster();
+        if (!cluster.getPartitionId(partitionPath).isPresent()) {
+            cluster = metadataUpdater.refreshLookupMetadata(partitionPath);
+        }
         long partitionId = cluster.getPartitionIdOrElseThrow(partitionPath);
         int bucketCount = cluster.getBucketCountOrFallback(tableInfo, partitionId);
         return new PartitionRoutingInfo(partitionId, bucketCount);
     }
 
-    protected void handleLookupResponse(
-            List<byte[]> result, CompletableFuture<LookupResult> lookupFuture) {
+    /** Decodes a response in the lookup's completion chain, fetching missing schemas as needed. */
+    protected CompletableFuture<LookupResult> decodeLookupResponse(List<byte[]> result) {
         List<MemorySegment> valueList = new ArrayList<>(result.size());
         Set<Short> schemaIdsToRequest = new HashSet<>();
         boolean allTargetSchema = true;
@@ -142,37 +143,29 @@ abstract class AbstractLookuper implements Lookuper {
         }
         // all schema ids are the target schema id, fast path
         if (allTargetSchema) {
-            lookupFuture.complete(processAllTargetSchemaRows(valueList));
-            return;
+            return CompletableFuture.completedFuture(processAllTargetSchemaRows(valueList));
         }
 
         // all schema ids and decoders are cached in local
         if (schemaIdsToRequest.isEmpty()) {
-            lookupFuture.complete(processSchemaMismatchedRows(valueList));
-            return;
+            return CompletableFuture.completedFuture(processSchemaMismatchedRows(valueList));
         }
 
         // need to fetch schema infos for schema ids
         List<CompletableFuture<SchemaInfo>> schemaFutures =
                 new ArrayList<>(schemaIdsToRequest.size());
         for (short schemaId : schemaIdsToRequest) {
-            CompletableFuture<SchemaInfo> schemaFuture = schemaGetter.getSchemaInfoAsync(schemaId);
-            schemaFutures.add(schemaFuture);
+            schemaFutures.add(schemaGetter.getSchemaInfoAsync(schemaId));
         }
-        FutureUtils.ConjunctFuture<Collection<SchemaInfo>> allFutures =
-                FutureUtils.combineAll(schemaFutures);
-        // normal async path
-        allFutures.whenComplete(
-                (schemas, error) -> {
-                    if (error != null) {
-                        lookupFuture.completeExceptionally(
-                                new RuntimeException(
-                                        "Failed to get schema infos for lookup", error));
-                    } else {
-                        LookupResult lookupResult = processSchemaRequestedRows(schemas, valueList);
-                        lookupFuture.complete(lookupResult);
-                    }
-                });
+        return FutureUtils.combineAll(schemaFutures)
+                .handle(
+                        (schemas, error) -> {
+                            if (error != null) {
+                                throw new RuntimeException(
+                                        "Failed to get schema infos for lookup", error);
+                            }
+                            return processSchemaRequestedRows(schemas, valueList);
+                        });
     }
 
     protected LookupResult processAllTargetSchemaRows(List<MemorySegment> valueList) {

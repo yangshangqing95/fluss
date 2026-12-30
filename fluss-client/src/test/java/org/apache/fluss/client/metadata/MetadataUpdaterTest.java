@@ -26,6 +26,7 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LeaderNotAvailableException;
+import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -51,8 +52,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -458,6 +461,34 @@ public class MetadataUpdaterTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
+    void testLookupPartitionRefreshTriesAnotherServer(boolean disconnected) throws Exception {
+        MetadataResponse initial = routingPartitionResponse(1, 0, true);
+        initial.addTabletServer().setNodeId(2).setHost("localhost").setPort(8081);
+        Cluster cluster = updateRouting(initial, null, false);
+        List<Integer> attempts = new ArrayList<>();
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, key) -> {
+                            attempts.add(node.id());
+                            if (attempts.size() == 1) {
+                                return disconnected
+                                        ? FutureUtils.completedExceptionally(
+                                                new NetworkException("Disconnected"))
+                                        : CompletableFuture.completedFuture(new MetadataResponse());
+                            }
+                            return CompletableFuture.completedFuture(leaderResponse(true, 1));
+                        });
+        MetadataUpdater updater = new MetadataUpdater(client, new Configuration(), cluster);
+        PhysicalTablePath partition = PhysicalTablePath.of(TablePath.of("db", "table"), "p");
+
+        Cluster refreshed = updater.refreshLookupMetadata(partition);
+
+        assertThat(attempts).containsExactlyInAnyOrder(1, 2);
+        assertThat(refreshed.getPartitionId(partition)).hasValue(2L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void testNewTabletServerClientForLeader(boolean partitioned) {
         TablePath tablePath = TablePath.of("db", "table");
         TableBucket tableBucket = new TableBucket(1, partitioned ? 2L : null, 0);
@@ -475,6 +506,9 @@ public class MetadataUpdaterTest {
         assertThatThrownBy(() -> updater.newTabletServerClientForLeader(tablePath, tableBucket))
                 .isInstanceOf(LeaderNotAvailableException.class)
                 .hasMessageContaining("Leader not found");
+        // A visible table with no elected leader must remain retriable for lookups too.
+        assertThatThrownBy(() -> updater.leaderForLookup(tablePath, tableBucket))
+                .isInstanceOf(LeaderNotAvailableException.class);
 
         // the leader is not one of the tablet servers, so it is looked up again next time
         leader.set(5);

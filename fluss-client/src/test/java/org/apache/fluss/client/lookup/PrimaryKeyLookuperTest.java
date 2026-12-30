@@ -25,9 +25,11 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -36,6 +38,7 @@ import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.ProjectedRow;
+import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.LookupResponse;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
@@ -47,6 +50,7 @@ import org.apache.fluss.types.DataTypes;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -78,6 +82,56 @@ class PrimaryKeyLookuperTest {
             PhysicalTablePath.of(TABLE_PATH, PARTITION_B);
     private static final PhysicalTablePath HISTORICAL_PARTITION_PATH =
             PhysicalTablePath.of(TABLE_PATH, HISTORICAL_PARTITION_VALUE);
+
+    @Test
+    void testDecodeFailureAfterSchemaFetchCompletesLookup() throws Exception {
+        TableInfo tableInfo = createTableInfo();
+        ControllableLookupGateway gateway = new ControllableLookupGateway();
+        TestingMetadataUpdater metadataUpdater =
+                TestingMetadataUpdater.builder(Collections.singletonMap(TABLE_PATH, tableInfo))
+                        .withTabletServerGateway(NODE1.id(), gateway)
+                        .build();
+        metadataUpdater.updateCluster(createCluster());
+        CompletableFuture<Integer> requestedSchemaId = new CompletableFuture<>();
+        CompletableFuture<SchemaInfo> schema = new CompletableFuture<>();
+        TestingSchemaGetter schemaGetter =
+                new TestingSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema()) {
+                    @Override
+                    public CompletableFuture<SchemaInfo> getSchemaInfoAsync(int schemaId) {
+                        requestedSchemaId.complete(schemaId);
+                        return schema;
+                    }
+                };
+        IllegalArgumentException failure = new IllegalArgumentException("Invalid evolved value");
+        LookupClient client = new LookupClient(new Configuration(), metadataUpdater);
+        try {
+            Lookuper lookuper =
+                    new PrimaryKeyLookuper(
+                            tableInfo, schemaGetter, metadataUpdater, client, false, false) {
+                        @Override
+                        protected LookupResult processSchemaRequestedRows(
+                                Collection<SchemaInfo> schemas, List<MemorySegment> values) {
+                            throw failure;
+                        }
+                    };
+            CompletableFuture<LookupResult> result =
+                    lookuper.lookup(GenericRow.of(1, BinaryString.fromString(PARTITION_A)));
+            PendingLookup pending = gateway.pollLookup();
+            assertThat(pending).isNotNull();
+            byte[] value = new byte[2];
+            KvValueLayout.PLAIN.writeSchemaId(value, (short) 2);
+            LookupResponse response = new LookupResponse();
+            addResponseBucket(pending.request, response).addValue().setValues(value);
+            pending.responseFuture.complete(response);
+
+            assertThat(requestedSchemaId.get(5, TimeUnit.SECONDS)).isEqualTo(2);
+            assertThat(result).isNotDone();
+            schema.complete(new SchemaInfo(tableInfo.getSchema(), 2));
+            assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS)).hasCause(failure);
+        } finally {
+            client.close(Duration.ofSeconds(5));
+        }
+    }
 
     @Test
     void testFallbackUsesOriginalPartitionWhenLookupRowIsReused() throws Exception {

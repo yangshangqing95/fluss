@@ -20,7 +20,7 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.getter.PartitionGetter;
-import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.SchemaGetter;
@@ -43,6 +43,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+
+import static org.apache.fluss.utils.concurrent.FutureUtils.completedExceptionally;
 
 /**
  * An implementation of {@link Lookuper} that lookups by prefix key. A prefix key is a prefix subset
@@ -241,37 +243,29 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                 bucketCount = routing.getBucketCount();
             } catch (PartitionNotExistException e) {
                 return CompletableFuture.completedFuture(new LookupResult(Collections.emptyList()));
-            } catch (InvalidBucketRoutingException e) {
-                CompletableFuture<LookupResult> failed = new CompletableFuture<>();
-                failed.completeExceptionally(e);
-                return failed;
+            } catch (ApiException e) {
+                return completedExceptionally(e);
             }
         }
 
         // Compute bucket ID after partition resolution — needs per-partition bucket count
         int bucketId = bucketingFunction.bucketing(bucketKeyBytes, bucketCount);
 
-        CompletableFuture<LookupResult> lookupFuture = new CompletableFuture<>();
         TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucketId);
-        lookupClient
+        return lookupClient
                 .prefixLookup(
                         tableInfo.getTablePath(),
                         tableBucket,
                         keyLayout.encode(KvNamespace.DATA, prefixKeyBytes),
                         bucketCount)
-                .whenComplete(
-                        (result, error) -> {
-                            if (error != null) {
-                                lookupFuture.completeExceptionally(
-                                        new RuntimeException(
-                                                "Failed to perform prefix lookup for table: "
-                                                        + tableInfo.getTablePath(),
-                                                error));
-                            } else {
-                                handleLookupResponse(result, lookupFuture);
-                            }
-                        });
-        return lookupFuture;
+                .exceptionally(
+                        error -> {
+                            throw new RuntimeException(
+                                    "Failed to perform prefix lookup for table: "
+                                            + tableInfo.getTablePath(),
+                                    error);
+                        })
+                .thenCompose(this::decodeLookupResponse);
     }
 
     /** Copies the key values that can be backed by mutable memory: strings and binaries. */

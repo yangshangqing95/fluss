@@ -59,6 +59,7 @@ import static org.apache.fluss.client.metadata.TestingMetadataUpdater.COORDINATO
 import static org.apache.fluss.client.metadata.TestingMetadataUpdater.NODE1;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link PrefixKeyLookuper}. */
 class PrefixKeyLookuperTest {
@@ -67,6 +68,40 @@ class PrefixKeyLookuperTest {
     private static final long TABLE_ID = 1L;
     private static final byte[] FIRST = "abcdefghij".getBytes(StandardCharsets.UTF_8);
     private static final byte[] SECOND = "klmnopqrst".getBytes(StandardCharsets.UTF_8);
+
+    @Test
+    void testTruncatedSchemaIdFailsPrefixLookup() throws Exception {
+        TableInfo tableInfo = legacyPaimonTable(DataTypes.STRING());
+        ControllablePrefixLookupGateway gateway = new ControllablePrefixLookupGateway();
+        TestingMetadataUpdater metadataUpdater =
+                TestingMetadataUpdater.builder(Collections.singletonMap(TABLE_PATH, tableInfo))
+                        .withTabletServerGateway(NODE1.id(), gateway)
+                        .build();
+        metadataUpdater.updateCluster(cluster());
+        LookupClient client = new LookupClient(new Configuration(), metadataUpdater);
+        try {
+            Lookuper lookuper =
+                    new PrefixKeyLookuper(
+                            tableInfo,
+                            new TestingSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema()),
+                            metadataUpdater,
+                            client,
+                            Collections.singletonList("a"));
+            CompletableFuture<LookupResult> result = lookuper.lookup(GenericRow.of(1L));
+            CompletableFuture<PrefixLookupResponse> pending = gateway.pollResponse();
+            assertThat(pending).isNotNull();
+            PrefixLookupResponse response = new PrefixLookupResponse();
+            PbPrefixLookupRespForBucket bucket = response.addBucketsResp();
+            bucket.setBucketId(0);
+            bucket.addValueList().addValue(new byte[] {1}, 0, 1);
+            pending.complete(response);
+
+            assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IndexOutOfBoundsException.class);
+        } finally {
+            client.close(Duration.ofSeconds(5));
+        }
+    }
 
     @Test
     void testClientFilterKeepsStringKeyWhenRowIsReused() throws Exception {

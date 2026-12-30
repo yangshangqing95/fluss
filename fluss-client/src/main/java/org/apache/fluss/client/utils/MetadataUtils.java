@@ -22,6 +22,7 @@ import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -60,6 +61,8 @@ import java.util.concurrent.TimeoutException;
 public class MetadataUtils {
 
     private static final Random randOffset = new Random();
+    // RpcClient has no request timeout, so bound the wait for a synchronous refresh here.
+    private static final int METADATA_REQUEST_TIMEOUT_SECONDS = 30;
 
     /**
      * full update cluster, means we will rebuild the cluster by clearing all cached table in
@@ -72,12 +75,7 @@ public class MetadataUtils {
         return sendMetadataRequestAndRebuildCluster(gateway, false, null, tablePaths, null, null);
     }
 
-    /**
-     * Partial update cluster, means we will rebuild the cluster by sending metadata request to
-     * request the input tables/partitions in physicalTablePaths, after that add those
-     * tables/partitions into cluster. The origin tables/partitions in cluster will not be cleared,
-     * but will be updated.
-     */
+    /** Refreshes the requested metadata while retaining other tables in the cached cluster. */
     public static Cluster sendMetadataRequestAndRebuildCluster(
             Cluster cluster,
             RpcClient client,
@@ -86,11 +84,29 @@ public class MetadataUtils {
             @Nullable Collection<Long> tablePartitionIds,
             ServerNode serverNode)
             throws ExecutionException, InterruptedException, TimeoutException {
+        MetadataRequest request =
+                ClientRpcMessageUtils.makeMetadataRequest(
+                        tablePaths, tablePartitionNames, tablePartitionIds);
+        return sendMetadataRequestAndRebuildCluster(cluster, client, request, null, serverNode);
+    }
+
+    /**
+     * Refreshes the requested metadata. For lookups, the response must include the requested table
+     * or named partition before it is merged with the cache.
+     */
+    public static Cluster sendMetadataRequestAndRebuildCluster(
+            Cluster cluster,
+            RpcClient client,
+            MetadataRequest request,
+            @Nullable PhysicalTablePath requiredPath,
+            ServerNode serverNode)
+            throws ExecutionException, InterruptedException, TimeoutException {
         AdminReadOnlyGateway gateway =
                 GatewayClientProxy.createGatewayProxy(
                         () -> serverNode, client, AdminReadOnlyGateway.class);
-        return sendMetadataRequestAndRebuildCluster(
-                gateway, true, cluster, tablePaths, tablePartitionNames, tablePartitionIds);
+        return sendMetadataRequestAndRebuildClusterAsync(
+                        gateway, true, cluster, request, requiredPath)
+                .get(METADATA_REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 
     /** maybe partial update cluster. */
@@ -102,8 +118,6 @@ public class MetadataUtils {
             @Nullable Collection<PhysicalTablePath> tablePartitions,
             @Nullable Collection<Long> tablePartitionIds)
             throws ExecutionException, InterruptedException, TimeoutException {
-        // TODO currently, we don't have timeout logic in RpcClient, it will let the get() block
-        // forever. So we time out here
         return sendMetadataRequestAndRebuildClusterAsync(
                         gateway,
                         partialUpdate,
@@ -111,7 +125,7 @@ public class MetadataUtils {
                         tablePaths,
                         tablePartitions,
                         tablePartitionIds)
-                .get(30, TimeUnit.SECONDS);
+                .get(METADATA_REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 
     /**
@@ -129,6 +143,16 @@ public class MetadataUtils {
         MetadataRequest metadataRequest =
                 ClientRpcMessageUtils.makeMetadataRequest(
                         tablePaths, tablePartitions, tablePartitionIds);
+        return sendMetadataRequestAndRebuildClusterAsync(
+                gateway, partialUpdate, originCluster, metadataRequest, null);
+    }
+
+    private static CompletableFuture<Cluster> sendMetadataRequestAndRebuildClusterAsync(
+            AdminReadOnlyGateway gateway,
+            boolean partialUpdate,
+            Cluster originCluster,
+            MetadataRequest metadataRequest,
+            @Nullable PhysicalTablePath requiredPath) {
         return gateway.metadata(metadataRequest)
                 .thenApply(
                         response -> {
@@ -152,6 +176,16 @@ public class MetadataUtils {
 
                             NewTableMetadata newTableMetadata =
                                     getTableMetadataToUpdate(originCluster, response);
+
+                            // GET_METADATA omits inaccessible paths. Visible paths are present
+                            // even without a leader, and a missing partition is an explicit error.
+                            // The cache may still contain metadata from before an ACL revocation.
+                            if (requiredPath != null && !newTableMetadata.contains(requiredPath)) {
+                                throw new AuthorizationException(
+                                        "No DESCRIBE permission on table '"
+                                                + requiredPath.getTablePath()
+                                                + "'.");
+                            }
 
                             if (partialUpdate) {
                                 newTableMetadata.mergeIndexes(originCluster);
@@ -381,6 +415,12 @@ public class MetadataUtils {
             this.partitionIdByPath = partitionIdByPath;
             this.bucketCountByTableOrPartition = bucketCountByTableOrPartition;
             this.bucketCountEpochByTableId = bucketCountEpochByTableId;
+        }
+
+        private boolean contains(PhysicalTablePath path) {
+            return path.getPartitionName() == null
+                    ? tablePathToTableId.containsKey(path.getTablePath())
+                    : partitionIdByPath.containsKey(path);
         }
 
         private void mergeIndexes(Cluster originCluster) {

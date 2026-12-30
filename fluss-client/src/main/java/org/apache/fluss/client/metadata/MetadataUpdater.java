@@ -26,6 +26,9 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.ApiException;
+import org.apache.fluss.exception.AuthenticationException;
+import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NetworkException;
@@ -43,6 +46,7 @@ import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
+import org.apache.fluss.rpc.messages.MetadataRequest;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -64,6 +68,7 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeMetadataRequest;
 import static org.apache.fluss.client.utils.MetadataUtils.getOneAvailableTabletServerNode;
 import static org.apache.fluss.client.utils.MetadataUtils.sendMetadataRequestAndRebuildCluster;
 import static org.apache.fluss.client.utils.MetadataUtils.sendMetadataRequestAndRebuildClusterAsync;
@@ -114,18 +119,20 @@ public class MetadataUpdater {
     }
 
     public int leaderFor(TablePath tablePath, TableBucket tableBucket) {
+        return leaderFor(tablePath, tableBucket, false);
+    }
+
+    /** Resolves a lookup leader, failing if the server filters out the requested table. */
+    public int leaderForLookup(TablePath tablePath, TableBucket tableBucket) {
+        return leaderFor(tablePath, tableBucket, true);
+    }
+
+    private int leaderFor(TablePath tablePath, TableBucket tableBucket, boolean requireTable) {
         Integer serverNode = cluster.leaderFor(tableBucket);
         if (serverNode == null) {
             for (int i = 0; i < MAX_RETRY_TIMES; i++) {
-                // check if bucket is for a partition
-                if (tableBucket.getPartitionId() != null) {
-                    updateMetadata(
-                            Collections.singleton(tablePath),
-                            null,
-                            Collections.singleton(tableBucket.getPartitionId()));
-                } else {
-                    updateMetadata(Collections.singleton(tablePath), null, null);
-                }
+                updateTableOrPartitionMetadata(
+                        tablePath, tableBucket.getPartitionId(), requireTable);
                 serverNode = cluster.leaderFor(tableBucket);
                 if (serverNode != null) {
                     break;
@@ -256,9 +263,43 @@ public class MetadataUpdater {
     }
 
     public void updateTableOrPartitionMetadata(TablePath tablePath, @Nullable Long partitionId) {
+        updateTableOrPartitionMetadata(tablePath, partitionId, false);
+    }
+
+    /**
+     * Returns a snapshot containing the requested table or partition. A failed refresh or a
+     * bootstrap-only response cannot confirm that a partition is missing.
+     */
+    public Cluster refreshLookupMetadata(PhysicalTablePath path) {
+        TablePath table = path.getTablePath();
+        boolean partition = path.getPartitionName() != null;
+        // Named partitions are resolved before enqueueing. The sender already backs off and
+        // retries table-only refreshes for missing partition IDs.
+        int attempts = partition ? MAX_RETRY_TIMES : 1;
+        for (int i = 0; i < attempts; i++) {
+            // Bootstrap may have cleared the parent table needed to decode the partition.
+            Set<TablePath> tables =
+                    !partition || !cluster.getTableId(table).isPresent()
+                            ? Collections.singleton(table)
+                            : null;
+            MetadataRequest request =
+                    makeMetadataRequest(
+                            tables, partition ? Collections.singleton(path) : null, null);
+            Cluster refreshed = updateMetadata(request, path);
+            if (refreshed != null) {
+                return refreshed;
+            }
+        }
+        throw new StaleMetadataException("Failed to refresh lookup metadata for " + path);
+    }
+
+    private void updateTableOrPartitionMetadata(
+            TablePath tablePath, @Nullable Long partitionId, boolean requireTable) {
         Collection<Long> partitionIds =
                 partitionId == null ? null : Collections.singleton(partitionId);
-        updateMetadata(Collections.singleton(tablePath), null, partitionIds);
+        updateMetadata(
+                makeMetadataRequest(Collections.singleton(tablePath), null, partitionIds),
+                requireTable ? PhysicalTablePath.of(tablePath) : null);
     }
 
     /**
@@ -350,23 +391,27 @@ public class MetadataUpdater {
             @Nullable Collection<PhysicalTablePath> tablePartitionNames,
             @Nullable Collection<Long> tablePartitionIds)
             throws PartitionNotExistException, TableNotExistException {
+        updateMetadata(
+                makeMetadataRequest(tablePaths, tablePartitionNames, tablePartitionIds), null);
+    }
+
+    /** Returns the refreshed snapshot, or null if the requested metadata was not fetched. */
+    private @Nullable Cluster updateMetadata(
+            MetadataRequest request, @Nullable PhysicalTablePath requiredPath) {
         ServerNode serverNode =
                 getOneAvailableTabletServerNode(cluster, unavailableTabletServerIds);
         try {
+            Cluster refreshed = null;
             synchronized (this) {
                 if (serverNode == null) {
                     LOG.info(
                             "No available tablet server to update metadata, try to re-initialize cluster using bootstrap server.");
                     cluster = initializeCluster(conf, rpcClient);
                 } else {
-                    cluster =
+                    refreshed =
                             sendMetadataRequestAndRebuildCluster(
-                                    cluster,
-                                    rpcClient,
-                                    tablePaths,
-                                    tablePartitionNames,
-                                    tablePartitionIds,
-                                    serverNode);
+                                    cluster, rpcClient, request, requiredPath, serverNode);
+                    cluster = refreshed;
                 }
             }
 
@@ -377,6 +422,7 @@ public class MetadataUpdater {
                         "After update metadata, unavailable tabletServer set: {}",
                         unavailableTabletServerIds);
             }
+            return refreshed;
         } catch (Exception e) {
             Throwable t = stripExecutionException(e);
             if (t instanceof RetriableException || t instanceof TimeoutException) {
@@ -388,6 +434,11 @@ public class MetadataUpdater {
                             unavailableTabletServerIds);
                 }
                 LOG.warn("Failed to update metadata, but the exception is re-triable.", t);
+                return null;
+            } else if (requiredPath != null
+                    && (t instanceof AuthorizationException
+                            || t instanceof AuthenticationException)) {
+                throw (ApiException) t;
             } else if (t instanceof PartitionNotExistException) {
                 LOG.debug("Failed to update metadata because the partition does not exist", t);
                 throw (PartitionNotExistException) t;
